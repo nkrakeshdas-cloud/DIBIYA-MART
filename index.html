@@ -73,7 +73,13 @@
           <div><label>Unit</label><input id="pUnit" placeholder="যেনে: kg, packet, piece"></div>
         </div>
         <label>Description</label><textarea id="pDescription" placeholder="Product-ৰ বিৱৰণ"></textarea>
-        <label>Image URL (ঐচ্ছিক)</label><input id="pImage" type="url" placeholder="https://...">
+        <label>Product Photo (Mobile Gallery-ৰ পৰা)</label>
+        <input id="pImageFile" type="file" accept="image/*">
+        <div id="imagePreviewWrap" class="hidden" style="margin-top:10px">
+          <img id="imagePreview" alt="Product photo preview" style="width:120px;height:120px;object-fit:cover;border-radius:10px;border:1px solid #dce6df">
+          <div class="muted small">এই Photo-টো Product-ত ব্যৱহাৰ হ'ব।</div>
+        </div>
+        <label>Image URL (ঐচ্ছিক – URL থাকিলে)</label><input id="pImage" type="url" placeholder="https://...">
         <div class="actions"><button id="saveProductBtn">Save Product</button><button id="clearProductBtn" class="secondary">Clear</button></div>
         <p id="productMessage" class="muted"></p>
         <h2 style="margin-top:22px">আপোনাৰ Products</h2><div id="adminProducts" class="grid"></div>
@@ -114,6 +120,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-storage-compat.js"></script>
 <script>
 const firebaseConfig = {
   apiKey: "AIzaSyDRtdLPWDIWYpPgYDKaoA1D56q5Az7K1KE",
@@ -126,7 +133,8 @@ const firebaseConfig = {
 firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
 const db = firebase.firestore();
-let currentUser=null, isAdmin=false, cart=[], productsCache=[], deliveryRate=0;
+const storage = firebase.storage();
+let currentUser=null, isAdmin=false, cart=[], productsCache=[], deliveryRate=0, selectedProductImage=null;
 const $ = id => document.getElementById(id);
 const money = n => "₹"+Number(n||0).toFixed(2);
 function msg(id,text,cls="muted"){ $(id).textContent=text; $(id).className=cls; }
@@ -163,15 +171,43 @@ auth.onAuthStateChanged(async user=>{
   }catch(e){alert("Profile load error: "+e.message);}
 });
 
-function clearProductForm(){["editProductId","pName","pPrice","pUnit","pDescription","pImage"].forEach(id=>$(id).value="");}
+function clearProductForm(){
+  ["editProductId","pName","pPrice","pUnit","pDescription","pImage"].forEach(id=>$(id).value="");
+  $("pImageFile").value="";selectedProductImage=null;$("imagePreviewWrap").classList.add("hidden");$("imagePreview").src="";
+}
 $("clearProductBtn").onclick=clearProductForm;
+$("pImageFile").onchange=()=>{
+  const file=$("pImageFile").files[0];selectedProductImage=file||null;
+  if(!file){$("imagePreviewWrap").classList.add("hidden");return;}
+  if(!file.type.startsWith("image/")){selectedProductImage=null;$("pImageFile").value="";msg("productMessage","অনুগ্ৰহ কৰি Photo/Image file বাছনি কৰক।","error");return;}
+  if(file.size>5*1024*1024){selectedProductImage=null;$("pImageFile").value="";msg("productMessage","Photo-ৰ size 5 MB-তকৈ কম হ'ব লাগিব।","error");return;}
+  $("imagePreview").src=URL.createObjectURL(file);$("imagePreviewWrap").classList.remove("hidden");msg("productMessage","Photo বাছনি কৰা হৈছে। Save Product টিপক।","success");
+};
 $("saveProductBtn").onclick=async()=>{
   if(!isAdmin)return;
+  const btn=$("saveProductBtn");
   const data={name:$("pName").value.trim(),price:Number($("pPrice").value),unit:$("pUnit").value.trim(),description:$("pDescription").value.trim(),imageUrl:$("pImage").value.trim(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()};
   if(!data.name||!Number.isFinite(data.price)||data.price<0){msg("productMessage","Product Name আৰু সঠিক Price দিয়ক।","error");return;}
-  try{const id=$("editProductId").value;if(id)await db.collection("products").doc(id).update(data);else{data.createdAt=firebase.firestore.FieldValue.serverTimestamp();data.active=true;await db.collection("products").add(data);}
-    clearProductForm();msg("productMessage","Product saved successfully","success");loadAdminProducts();
-  }catch(e){msg("productMessage",e.message,"error");}
+  if(selectedProductImage&&!currentUser){msg("productMessage","আগতে Admin হিচাপে Login কৰক।","error");return;}
+  btn.disabled=true;
+  try{
+    const id=$("editProductId").value;
+    if(selectedProductImage){
+      msg("productMessage","Photo Upload হৈ আছে... অনুগ্ৰহ কৰি অপেক্ষা কৰক।");
+      const safeName=selectedProductImage.name.replace(/[^a-zA-Z0-9._-]/g,"_");
+      const imageRef=storage.ref().child("product-images/"+currentUser.uid+"/"+Date.now()+"_"+safeName);
+      const uploadTask= imageRef.put(selectedProductImage);
+      await new Promise((resolve,reject)=>uploadTask.on("state_changed",snap=>{
+        const percent=Math.round((snap.bytesTransferred/snap.totalBytes)*100);
+        msg("productMessage","Photo Upload হৈ আছে... "+percent+"%");
+      },reject,resolve));
+      data.imageUrl=await imageRef.getDownloadURL();
+    }
+    if(id)await db.collection("products").doc(id).update(data);
+    else{data.createdAt=firebase.firestore.FieldValue.serverTimestamp();data.active=true;await db.collection("products").add(data);}
+    clearProductForm();msg("productMessage","Product আৰু Photo সফলভাৱে Save হৈছে।","success");loadAdminProducts();
+  }catch(e){msg("productMessage","Save/Upload Error: "+e.message,"error");}
+  finally{btn.disabled=false;}
 };
 async function getProducts(){const s=await db.collection("products").get();productsCache=s.docs.map(d=>({id:d.id,...d.data()})).filter(p=>p.active!==false);return productsCache;}
 function productCard(p,admin=false){
@@ -180,7 +216,7 @@ function productCard(p,admin=false){
 }
 async function loadAdminProducts(){try{const p=await getProducts();$("adminProducts").innerHTML=p.map(x=>productCard(x,true)).join("")||"এতিয়াও Product যোগ কৰা হোৱা নাই।";}catch(e){msg("productMessage",e.message,"error");}}
 async function loadCustomerProducts(){try{const p=await getProducts();$("customerProducts").innerHTML=p.map(x=>productCard(x,false)).join("")||"এতিয়াও Product উপলব্ধ নহয়।";}catch(e){$("customerProducts").textContent=e.message;}}
-window.editProduct=id=>{const p=productsCache.find(x=>x.id===id);if(!p)return;$("editProductId").value=id;$("pName").value=p.name||"";$("pPrice").value=p.price??"";$("pUnit").value=p.unit||"";$("pDescription").value=p.description||"";$("pImage").value=p.imageUrl||"";window.scrollTo({top:0,behavior:"smooth"});};
+window.editProduct=id=>{const p=productsCache.find(x=>x.id===id);if(!p)return;$("editProductId").value=id;$("pName").value=p.name||"";$("pPrice").value=p.price??"";$("pUnit").value=p.unit||"";$("pDescription").value=p.description||"";$("pImage").value=p.imageUrl||"";$("pImageFile").value="";selectedProductImage=null;if(p.imageUrl){$("imagePreview").src=p.imageUrl;$("imagePreviewWrap").classList.remove("hidden");}else{$("imagePreviewWrap").classList.add("hidden");}window.scrollTo({top:0,behavior:"smooth"});};
 window.deleteProduct=async id=>{if(!confirm("এই Product Delete কৰিবনে?"))return;try{await db.collection("products").doc(id).update({active:false});loadAdminProducts();}catch(e){alert(e.message);}};
 $("refreshProductsBtn").onclick=loadCustomerProducts;
 window.addToCart=id=>{const p=productsCache.find(x=>x.id===id);if(!p)return;const old=cart.find(x=>x.id===id);if(old)old.quantity++;else cart.push({id,name:p.name,price:Number(p.price),unit:p.unit||"",quantity:1});renderCart();};
